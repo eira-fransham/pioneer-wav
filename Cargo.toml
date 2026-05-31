@@ -6,7 +6,6 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0"
 chromaprint-next = "0.1"
-# image = "0.25"
 hound = "3.5"
 lofty = "0.24"
 clap = { version = "4.6", features = ["derive"] }
@@ -15,7 +14,6 @@ num_cpus = "1.17"
 tempfile = "3.27"
 rubato = "3.0"
 indicatif = "0.18"
-# nanomp3 = "0.1"
 
 [dependencies.symphonia]
 version = "0.6"

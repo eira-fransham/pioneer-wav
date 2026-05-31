@@ -41,8 +41,6 @@ struct Args {
     output: PathBuf,
     #[arg(short, long, requires = "recursive")]
     deduplicate: bool,
-    // #[arg(long)]
-    // resize_cover: String,
     #[arg(short, long)]
     recursive: bool,
 }
@@ -91,175 +89,7 @@ where
     (standard_rate, resampler)
 }
 
-// fn compress_images(tagged_file: &mut TaggedFile, [width, height]: [u32; 2]) -> anyhow::Result<()> {
-//     // No `tags_mut`, so we need to do this hack.
-//     let tag_types = tagged_file
-//         .tags()
-//         .iter()
-//         .map(|tag| tag.tag_type())
-//         .collect::<Vec<_>>();
-
-//     for tag_type in tag_types {
-//         let Some(tag) = tagged_file.tag_mut(tag_type) else {
-//             continue;
-//         };
-
-//         let mut pictures_to_remove = Vec::new();
-//         let mut new_cover = None::<(usize, Picture)>;
-//         for (pic_idx, picture) in tag.pictures().iter().enumerate() {
-//             if picture.pic_type() != PictureType::CoverFront {
-//                 pictures_to_remove.push(picture.pic_type());
-//                 continue;
-//             }
-
-//             let img_format = picture
-//                 .mime_type()
-//                 .and_then(|mime| ImageFormat::from_mime_type(mime.as_str()))
-//                 .unwrap_or(ImageFormat::Jpeg);
-
-//             let cover_front = image::load_from_memory_with_format(picture.data(), img_format)?;
-
-//             if cover_front.width() <= width && cover_front.height() <= height {
-//                 continue;
-//             }
-
-//             let resized = cover_front.resize_to_fill(width, height, FilterType::CatmullRom);
-
-//             let mut bytes = Vec::new();
-
-//             resized.write_with_encoder(JpegEncoder::new(&mut bytes))?;
-
-//             new_cover = Some((pic_idx, Picture::from_reader(&mut Cursor::new(bytes))?));
-//         }
-
-//         if let Some((i, new_cover)) = new_cover {
-//             tag.set_picture(i, new_cover);
-//         }
-
-//         for to_remove in pictures_to_remove {
-//             tag.remove_picture_type(to_remove);
-//         }
-//     }
-
-//     Ok(())
-// }
-
 impl Converter {
-    // fn convert_one_minimp3(
-    //     &self,
-    //     input: &Path,
-    //     output: &Path,
-    //     progress: &ProgressBar,
-    // ) -> anyhow::Result<()> {
-    //     thread_local! {
-    //         static BUFFERS: RefCell<(Vec<f32>, Vec<i24>)> = RefCell::new((Vec::new(), Vec::new()));
-    //     }
-
-    //     let file = File::open(input)?;
-    //     let tagged_file = lofty::probe::read_from(&mut file.try_clone().unwrap()).ok();
-
-    //     progress.set_length(file.len().unwrap_or_default());
-
-    //     let mut decoder = nanomp3::Decoder::new();
-
-    //     let mut reader = BufReader::new(file);
-
-    //     let mut temp_out = NamedTempFile::new()?;
-
-    //     BUFFERS.with_borrow_mut(|(pcm_buf, out_buf)| -> anyhow::Result<()> {
-    //         let frame = reader.fill_buf()?;
-
-    //         pcm_buf.resize(1024, 0.);
-    //         let (length, Some(info)) = decoder.decode(frame, pcm_buf) else {
-    //             anyhow::bail!("Could not get frame info");
-    //         };
-    //         progress.inc(length as _);
-
-    //         let channels = match info.channels.num() {
-    //             1 => CHANNEL_LAYOUT_MONO,
-    //             2 => CHANNEL_LAYOUT_STEREO,
-    //             channels => anyhow::bail!("Unsupported channel count for mp3: {channels}"),
-    //         };
-
-    //         let sample_rate = SampleRate::from(info.sample_rate);
-    //         let spec = AudioSpec::new(info.sample_rate, channels);
-
-    //         let output_spec = WavSpecEx {
-    //             // Pioneer CDJs and XDJs will refuse to read a wav marked with `FmtKind::Extensible` even
-    //             // though they can read 24-bit files just fine.
-    //             fmt_kind: FmtKind::PcmWaveFormat,
-    //             ..WavSpec {
-    //                 channels: spec.channels().count().try_into()?,
-    //                 sample_rate: sample_rate as u32,
-    //                 bits_per_sample: 24,
-    //                 sample_format: SampleFormat::Int,
-    //             }
-    //             .into()
-    //         };
-
-    //         let mut writer =
-    //             WavWriter::new_with_spec_ex(BufWriter::new(temp_out.as_file_mut()), output_spec)?;
-
-    //         let mut resampler = Resampler::<i24>::new(&spec, sample_rate as _, 2048);
-
-    //         let mut buffer = AudioBuffer::new(spec, length);
-    //         buffer.render(None, &pcm_buf[..length]);
-
-    //         let data = resampler.resample(GenericAudioBufferRef::F32(&buffer), out_buf);
-
-    //         for sample in data {
-    //             writer.write_sample(sample.inner())?;
-    //         }
-
-    //         while let Ok(frame) = reader.fill_buf() {
-    //             let (length, Some(info)) = decoder.decode(frame, pcm_buf) else {
-    //                 anyhow::bail!("Could not get frame info");
-    //             };
-    //             progress.inc(length as _);
-
-    //             let channels = match info.channels.num() {
-    //                 1 => CHANNEL_LAYOUT_MONO,
-    //                 2 => CHANNEL_LAYOUT_STEREO,
-    //                 channels => anyhow::bail!("Unsupported channel count for mp3: {channels}"),
-    //             };
-
-    //             let spec = AudioSpec::new(info.sample_rate, channels);
-
-    //             if buffer.spec() != &spec {
-    //                 anyhow::bail!("Inconsistent frame spec in mp3");
-    //             }
-
-    //             buffer.clear();
-    //             buffer.render(None, &pcm_buf[..length]);
-    //             let data = resampler.resample(GenericAudioBufferRef::F32(&buffer), out_buf);
-
-    //             for sample in data {
-    //                 writer.write_sample(sample.inner())?;
-    //             }
-    //         }
-
-    //         let data = resampler.flush(out_buf);
-    //         for sample in data {
-    //             writer.write_sample(sample.inner())?;
-    //         }
-
-    //         writer.finalize()?;
-
-    //         Ok(())
-    //     })?;
-
-    //     if let Some(mut tagged_file) = tagged_file {
-    //         tagged_file.change_file_type(FileType::Wav);
-    //         tagged_file.save_to(temp_out.as_file_mut(), WriteOptions::new())?;
-    //     }
-
-    //     temp_out.persist(output)?;
-
-    //     progress.finish();
-
-    //     Ok(())
-    // }
-
     fn convert_one(
         &self,
         input: &Path,
@@ -272,10 +102,6 @@ impl Converter {
 
         let file = File::open(input)?;
         let tagged_file = lofty::probe::read_from(&mut file.try_clone().unwrap()).ok();
-
-        // if let Err(e) = compress_images(&mut tagged_file, [400; 2]) {
-        //     progress.println(e.to_string());
-        // }
 
         let mss = MediaSourceStream::new(Box::new(file), Default::default());
         let mut reader =
@@ -562,13 +388,6 @@ fn main() -> anyhow::Result<()> {
             );
 
             let result = converter.convert_one(&input, &output, &progress);
-            // .or_else(|e| {
-            //     if input_file_name.extension() == Some(OsStr::new("mp3")) {
-            //         converter.convert_one_minimp3(&input, &output, &progress)
-            //     } else {
-            //         Err(e)
-            //     }
-            // });
 
             match result {
                 Ok(None) => progress.finish(),
