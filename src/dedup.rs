@@ -46,7 +46,7 @@ impl<'a> Fingerprinter<'a> {
         i16: FromSample<S>,
     {
         thread_local! {
-            static I16_BUF: RefCell<Vec<i16>> = RefCell::new(Vec::new());
+            static I16_BUF: RefCell<Vec<i16>> = const { RefCell::new(Vec::new()) };
         }
 
         I16_BUF.with_borrow_mut(|buf| {

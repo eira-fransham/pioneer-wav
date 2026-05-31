@@ -68,7 +68,7 @@ impl Converter {
         mut fingerprinter: Option<Fingerprinter<'_>>,
     ) -> anyhow::Result<Option<Cow<'static, str>>> {
         thread_local! {
-            static OUT_BUF: RefCell<Vec<i24>> = RefCell::new(Vec::new());
+            static OUT_BUF: RefCell<Vec<i24>> = const { RefCell::new(Vec::new()) };
         }
 
         let file = File::open(input)?;
@@ -92,7 +92,7 @@ impl Converter {
             progress.set_length(duration.get());
 
             if let Some(timebase) = default_audio_track.time_base
-                && let Ok(timestamp) = duration.get().try_into().map(|ts| Timestamp::new(ts))
+                && let Ok(timestamp) = duration.get().try_into().map(Timestamp::new)
                 && let Some(time) = timebase.calc_time(timestamp)
                 && time.as_secs() < 8
             {
@@ -127,7 +127,7 @@ impl Converter {
             fprint.start(packet_spec)?;
         }
 
-        let (sample_rate, mut resampler) = try_resampler::<i24>(&packet_spec, decoded.frames());
+        let (sample_rate, mut resampler) = try_resampler::<i24>(packet_spec, decoded.frames());
 
         let output_spec = WavSpecEx {
             // Pioneer CDJs and XDJs will refuse to read a wav marked with `FmtKind::Extensible` even
@@ -287,10 +287,11 @@ impl Converter {
 
             tagged_file.change_file_type(FileType::Wav);
 
-            for new_converted in [new_converted_riff, new_converted_id3v2] {
-                if let Some(converted) = new_converted {
-                    tagged_file.insert_tag(converted);
-                }
+            for converted in [new_converted_riff, new_converted_id3v2]
+                .into_iter()
+                .flatten()
+            {
+                tagged_file.insert_tag(converted);
             }
 
             tagged_file.save_to(temp_out.as_file_mut(), WriteOptions::new())?;

@@ -178,7 +178,7 @@ fn main() -> anyhow::Result<()> {
             }
 
             let input_file_name = input.strip_prefix(&input_path)?;
-            let output = output_name(&input_file_name, &args.output);
+            let output = output_name(input_file_name, &args.output);
 
             if let Some(parent) = output.parent() {
                 fs::create_dir_all(parent)?;

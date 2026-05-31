@@ -1,7 +1,13 @@
 [package]
-name = "audio-convert"
+name = "wav-convert"
+description = "Tool to convert a set of files to Pioneer CDJ/XDJ-compatible 24-bit wav"
+authors = ["Eira Fransham <eira.fransham@gmail.com>"]
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
+homepage = "https://github.com/eira-fransham/pioneer-wav"
+repository = "https://github.com/eira-fransham/pioneer-wav"
+resolver = "3"
 
 [dependencies]
 anyhow = "1.0"
@@ -20,6 +26,7 @@ dashmap = "6.2"
 [dependencies.symphonia]
 version = "0.6"
 git = "https://github.com/pdeljanov/Symphonia.git"
+rev = "24da13b"
 features = ["all-codecs", "all-formats"]
 
 [profile.release]
@@ -29,4 +36,4 @@ strip = "symbols"
 codegen-units = 1
 
 [patch.crates-io]
-hound = { git = "https://github.com/eira-fransham/hound.git" }
+hound = { git = "https://github.com/eira-fransham/hound.git", rev = "8926d46" }
