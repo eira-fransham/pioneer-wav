@@ -1,62 +1,47 @@
 use std::{
-    cell::RefCell,
-    fs::{self, File},
-    io::{self, BufWriter},
+    borrow::Cow,
+    collections::HashSet,
+    fs,
     path::{Path, PathBuf},
     sync::{Once, mpsc},
 };
 
-use chromaprint::Fingerprinter;
 use clap::Parser;
-use hound::{FmtKind, SampleFormat, WavSpec, WavSpecEx, WavWriter};
 use indicatif::{MultiProgress, ProgressBar, ProgressFinish, ProgressStyle};
-use lofty::{
-    config::WriteOptions,
-    file::{AudioFile, FileType, TaggedFile, TaggedFileExt},
-    picture::PictureType,
-    tag::{Accessor, ItemKey, ItemValue, Tag, TagItem, TagSupport, TagType},
-};
 use rayon::iter::{ParallelIterator, walk_tree};
-use symphonia::core::{
-    audio::{
-        AudioSpec,
-        conv::{FromSample, IntoSample},
-        sample::{Sample, i24},
-    },
-    formats::{
-        TrackType,
-        probe::{Hint, Probe},
-    },
-    io::MediaSourceStream,
-};
-use tempfile::NamedTempFile;
 
-use crate::resampler::Resampler;
+use crate::{convert::Converter, dedup::Deduplicator};
 
+mod convert;
+mod dedup;
 mod resampler;
 
+/// Convert one or more files to wav, keeping metadata and audio compatibility with Pioneer CDJs/XDJs
+///
+/// Default conversion to wav with almost all software will use the `WAVE_FORMAT_EXTENSIBLE` tag for 24-bit
+/// .wav, which CDJs refuse to load. This program will use `WAVE_FORMAT_PCM` instead, which supports 24-bit
+/// but is missing out on some other features. In particular, CDJs will ignore ID3v2 tags for .wav files,
+/// even though they can read them on other formats. This program will duplicate the ID3v2 tags to the RIFF
+/// section, allowing the files to contain both. Applications that can read ID3v2 will show the full metadata,
+/// including things like album art, but CDJs will still have enough information to read the track, album and
+/// artist.
 #[derive(Parser)]
 struct Args {
+    /// Input file or folder
     input: PathBuf,
+    /// Output file or folder
     output: PathBuf,
-    #[arg(short, long, requires = "recursive")]
+    /// (Requires `--recursive`) Use AcoustID audio fingerprinting to deduplicate files
+    ///
+    /// Short files (< 8 seconds) cannot be reliably fingerprinted, and so are ignored
+    #[arg(long, requires = "recursive")]
     deduplicate: bool,
+    /// (Requires `--deduplicate`) Ignore some files for the purposes of audio fingerprinting
+    #[arg(short, long, requires = "deduplicate")]
+    ignore_duplicates: Vec<PathBuf>,
+    /// Descend into the input folder, and write the results to the output folder (keeping directory structure)
     #[arg(short, long)]
     recursive: bool,
-}
-
-struct Converter {
-    hint: Hint,
-    probe: &'static Probe,
-}
-
-impl Default for Converter {
-    fn default() -> Self {
-        Self {
-            hint: Hint::new(),
-            probe: symphonia::default::get_probe(),
-        }
-    }
 }
 
 /// Sample rates supported by XDJ700, used as a lowest common denominator
@@ -72,230 +57,6 @@ impl From<u32> for SampleRate {
             ..=44100 => Self::Rate44100,
             _ => Self::Rate48000,
         }
-    }
-}
-
-fn try_resampler<T>(spec: &AudioSpec, chunk_size: usize) -> (SampleRate, Option<Resampler<T>>)
-where
-    T: Sample + FromSample<f32> + IntoSample<f32>,
-{
-    let standard_rate = SampleRate::from(spec.rate());
-    let resampler = if spec.rate() == standard_rate as u32 {
-        None
-    } else {
-        Some(Resampler::<T>::new(spec, standard_rate as _, chunk_size))
-    };
-
-    (standard_rate, resampler)
-}
-
-impl Converter {
-    fn convert_one(
-        &self,
-        input: &Path,
-        output: &Path,
-        progress: &ProgressBar,
-    ) -> anyhow::Result<Option<&'static str>> {
-        thread_local! {
-            static OUT_BUF: RefCell<Vec<i24>> = RefCell::new(Vec::new());
-        }
-
-        let file = File::open(input)?;
-        let tagged_file = lofty::probe::read_from(&mut file.try_clone().unwrap()).ok();
-
-        let mss = MediaSourceStream::new(Box::new(file), Default::default());
-        let mut reader =
-            self.probe
-                .probe(&self.hint, mss, Default::default(), Default::default())?;
-
-        let default_audio_track = reader
-            .default_track(TrackType::Audio)
-            .ok_or_else(|| io::Error::from(io::ErrorKind::Unsupported))?;
-
-        if let Some(duration) = default_audio_track.duration {
-            progress.set_length(duration.get());
-        } else {
-            progress.set_style(ProgressStyle::default_spinner());
-        }
-
-        let audio_codec_params = default_audio_track
-            .codec_params
-            .as_ref()
-            .and_then(|params| params.audio())
-            .ok_or_else(|| io::Error::from(io::ErrorKind::Unsupported))?;
-
-        let mut decoder = symphonia::default::get_codecs()
-            .make_audio_decoder(audio_codec_params, &Default::default())?;
-
-        let Some(first_packet) = reader.next_packet()? else {
-            anyhow::bail!("Audio file contains no packets!");
-        };
-
-        progress.inc(first_packet.dur.get());
-        let decoded = decoder.decode(&first_packet)?;
-
-        let packet_spec = decoded.spec();
-
-        let (sample_rate, mut resampler) = try_resampler::<i24>(&packet_spec, decoded.frames());
-
-        let output_spec = WavSpecEx {
-            // Pioneer CDJs and XDJs will refuse to read a wav marked with `FmtKind::Extensible` even
-            // though they can read 24-bit files just fine.
-            fmt_kind: FmtKind::PcmWaveFormat,
-            ..WavSpec {
-                channels: packet_spec.channels().count().try_into()?,
-                sample_rate: sample_rate as u32,
-                bits_per_sample: 24,
-                sample_format: SampleFormat::Int,
-            }
-            .into()
-        };
-
-        let mut temp_out = NamedTempFile::new()?;
-
-        let mut writer =
-            WavWriter::new_with_spec_ex(BufWriter::new(temp_out.as_file_mut()), output_spec)?;
-
-        OUT_BUF.with_borrow_mut(|buf| {
-            let data = if let Some(resampler) = resampler.as_mut() {
-                resampler.resample(decoded, buf)
-            } else {
-                decoded.copy_to_vec_interleaved(buf);
-                buf
-            };
-
-            for sample in data {
-                writer.write_sample(sample.inner())?;
-            }
-
-            Ok::<(), anyhow::Error>(())
-        })?;
-
-        while let Some(packet) = reader.next_packet()? {
-            progress.inc(packet.dur.get());
-            let decoded = decoder.decode(&packet)?;
-
-            OUT_BUF.with_borrow_mut(|buf| {
-                let data = if let Some(resampler) = resampler.as_mut() {
-                    resampler.resample(decoded, buf)
-                } else {
-                    decoded.copy_to_vec_interleaved(buf);
-                    buf
-                };
-
-                for sample in data {
-                    writer.write_sample(sample.inner())?;
-                }
-
-                Ok::<(), anyhow::Error>(())
-            })?;
-        }
-
-        if let Some(mut resampler) = resampler {
-            OUT_BUF.with_borrow_mut(|buf| {
-                let data = resampler.flush(buf);
-                for sample in data {
-                    writer.write_sample(sample.inner())?;
-                }
-
-                Ok::<(), anyhow::Error>(())
-            })?;
-        }
-
-        writer.finalize()?;
-
-        let warning = if let Some(mut tagged_file) = tagged_file {
-            static ARTIST_KEYS: &[ItemKey] = &[ItemKey::TrackArtist, ItemKey::AlbumArtist];
-
-            fn extract_tag<'a>(
-                tags: &'a Tag,
-                keys: &'a [ItemKey],
-            ) -> Option<(&'a str, &'a ItemKey)> {
-                for key in keys {
-                    if let Some(value) = tags.get_string(*key) {
-                        return Some((value, key));
-                    }
-                }
-                None
-            }
-
-            // Return the first file tag type that already has artist and album set
-            fn usable_tag_type(file: &TaggedFile) -> Option<TagType> {
-                for tags in file.primary_tag().into_iter().chain(file.tags()) {
-                    if extract_tag(tags, &ARTIST_KEYS).is_some()
-                        && extract_tag(tags, &[ItemKey::AlbumTitle]).is_some()
-                    {
-                        return Some(tags.tag_type());
-                    }
-                }
-                None
-            }
-
-            let primary_tag_type = usable_tag_type(&tagged_file);
-
-            let mut new_converted_riff = None;
-            let mut new_converted_id3v2 = None;
-            if let Some(primary_tag_type) = primary_tag_type
-                && FileType::Wav.tag_support(primary_tag_type) != TagSupport::ReadWrite
-                && let Some(primary) = tagged_file.tag(primary_tag_type).cloned()
-            {
-                for (new_converted, tag_type) in [
-                    (&mut new_converted_riff, TagType::RiffInfo),
-                    (&mut new_converted_id3v2, TagType::Id3v2),
-                ] {
-                    let converted = if let Some(out_tag) = tagged_file.tag_mut(tag_type) {
-                        out_tag
-                    } else {
-                        new_converted.insert(Tag::new(tag_type))
-                    };
-
-                    if let Some((title, _)) = extract_tag(&primary, &[ItemKey::TrackTitle]) {
-                        converted.set_title(title.trim().into());
-                    }
-                    if let Some((artist, _)) = extract_tag(&primary, &ARTIST_KEYS) {
-                        converted.set_artist(artist.trim().into());
-                    }
-                    if let Some((album, _)) = extract_tag(&primary, &[ItemKey::AlbumTitle]) {
-                        converted.set_album(album.trim().into());
-                    }
-                    if let Some((genre, _)) = extract_tag(&primary, &[ItemKey::Genre]) {
-                        converted.set_genre(genre.trim().into());
-                    }
-                    if let Some((bpm, _)) =
-                        extract_tag(&primary, &[ItemKey::Bpm, ItemKey::IntegerBpm])
-                    {
-                        converted.push(TagItem::new(
-                            ItemKey::Bpm,
-                            ItemValue::Text(bpm.trim().into()),
-                        ));
-                    }
-
-                    if let Some(cover) = primary.get_picture_type(PictureType::CoverFront) {
-                        converted.push_picture(cover.clone());
-                    }
-                }
-            }
-
-            tagged_file.change_file_type(FileType::Wav);
-
-            for new_converted in [new_converted_riff, new_converted_id3v2] {
-                if let Some(converted) = new_converted {
-                    tagged_file.insert_tag(converted);
-                }
-            }
-
-            tagged_file.save_to(temp_out.as_file_mut(), WriteOptions::new())?;
-
-            None
-        } else {
-            Some("Could not read input metadata")
-        };
-
-        temp_out.persist(output)?;
-
-        progress.finish();
-
-        Ok(warning)
     }
 }
 
@@ -315,13 +76,15 @@ fn main() -> anyhow::Result<()> {
     let converter = Converter::default();
 
     let progress_style = ProgressStyle::default_bar()
-        .template("{msg:120!} {bar:40.cyan/blue} ({elapsed}/{duration})")
+        .template("{bar:11.cyan/blue}{elapsed:>4}/{duration:<4}{wide_msg}")
         .unwrap();
     let err_style = ProgressStyle::default_bar()
-        .template("{msg:120!} {prefix:50.red}")
+        // Kinda hacky, but 19 means that the "file already exists" warning will not show the "at ..." part,
+        // while still letting the bar look good.
+        .template("{prefix:!19.red} {wide_msg}")
         .unwrap();
     let warning_style = ProgressStyle::default_bar()
-        .template("{msg:120!} {prefix:50.yellow}")
+        .template("{prefix:!19.yellow} {wide_msg}")
         .unwrap();
 
     rayon::ThreadPoolBuilder::new()
@@ -329,11 +92,56 @@ fn main() -> anyhow::Result<()> {
         .build_global()?;
 
     if args.recursive {
+        let deduplicator = if args.deduplicate {
+            Some(Deduplicator::default())
+        } else {
+            None
+        };
+
+        let input_path = fs::canonicalize(&args.input).unwrap_or(args.input);
+
+        let ignore_duplicates = args
+            .ignore_duplicates
+            .iter()
+            .filter_map(|ignored_path| {
+                let path = ignored_path
+                    .canonicalize()
+                    .map(Cow::Owned)
+                    .unwrap_or(Cow::Borrowed(&**ignored_path));
+
+                if !fs::exists(&path).unwrap_or_default() {
+                    eprintln!(
+                        "Specified to ignore {}, but it does not exist",
+                        ignored_path.display()
+                    );
+
+                    return None;
+                }
+
+                let relative_path = match path {
+                    Cow::Borrowed(path) => path.strip_prefix(&input_path).map(Cow::Borrowed),
+                    Cow::Owned(path) => path
+                        .strip_prefix(&input_path)
+                        .map(|path| Cow::Owned(path.to_path_buf())),
+                };
+
+                relative_path
+                    .inspect_err(|_| {
+                        eprintln!(
+                            "Specified to ignore {}, but it is not in the input folder",
+                            ignored_path.display()
+                        );
+                    })
+                    .ok()
+            })
+            .collect::<HashSet<_>>();
+
         let (failed_paths_sender, failed_paths) = mpsc::channel();
+        let (warning_paths_sender, warning_paths) = mpsc::channel();
 
         let progress = MultiProgress::new();
 
-        let walk = walk_tree(Err(args.input.clone()), |dir| {
+        let walk = walk_tree(Err(input_path.clone()), |dir| {
             let dir = match dir {
                 Ok(_file) => return vec![],
                 Err(dir) => dir,
@@ -369,7 +177,7 @@ fn main() -> anyhow::Result<()> {
                 return Ok(());
             }
 
-            let input_file_name = input.strip_prefix(&args.input)?;
+            let input_file_name = input.strip_prefix(&input_path)?;
             let output = output_name(&input_file_name, &args.output);
 
             if let Some(parent) = output.parent() {
@@ -387,11 +195,17 @@ fn main() -> anyhow::Result<()> {
                     .with_message(input_base_name.clone()),
             );
 
-            let result = converter.convert_one(&input, &output, &progress);
+            let fingerprinter = deduplicator
+                .as_ref()
+                .filter(|_| !ignore_duplicates.contains(input_file_name))
+                .map(|dedup| dedup.fingerprinter(input_file_name));
+            let result = converter.convert_one(&input, &output, &progress, fingerprinter);
 
             match result {
                 Ok(None) => progress.finish(),
                 Ok(Some(warning)) => {
+                    let _ = warning_paths_sender
+                        .send((input_file_name.to_owned(), warning.to_string()));
                     progress.set_style(warning_style.clone());
                     progress.set_prefix(warning.to_string());
                     progress.finish();
@@ -407,6 +221,23 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         })?;
 
+        let warnings_once = Once::new();
+        while let Ok((failed_path, err)) = warning_paths.try_recv() {
+            if failed_path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_none_or(|ext| !lofty::file::EXTENSIONS.contains(&ext))
+            {
+                continue;
+            }
+
+            warnings_once.call_once(|| eprintln!("\nWarnings:"));
+
+            let failed_path = failed_path.to_string_lossy();
+            eprintln!("{failed_path}");
+            eprintln!("\t{err}");
+        }
+
         let failed_once = Once::new();
         while let Ok((failed_path, err)) = failed_paths.try_recv() {
             if failed_path
@@ -417,7 +248,7 @@ fn main() -> anyhow::Result<()> {
                 continue;
             }
 
-            failed_once.call_once(|| eprintln!("Failed for:"));
+            failed_once.call_once(|| eprintln!("\nFailures:"));
 
             let failed_path = failed_path.to_string_lossy();
             eprintln!("{failed_path}");
@@ -427,7 +258,7 @@ fn main() -> anyhow::Result<()> {
         let progress = ProgressBar::no_length()
             .with_style(progress_style.clone())
             .with_finish(ProgressFinish::AndLeave);
-        converter.convert_one(&args.input, &args.output, &progress)?;
+        converter.convert_one(&args.input, &args.output, &progress, None)?;
         progress.finish();
     }
 
